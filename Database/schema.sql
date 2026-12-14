@@ -1,7 +1,12 @@
 -- ============================================================
 -- DataGridViewGui 示例库（SQLite）
--- 原项目用 Access(Test.accdb) + OleDb，现迁移到 SQLite + System.Data.SQLite
+-- 运行环境：.NET 10 + Microsoft.Data.Sqlite
+-- 演进：Access(Test.accdb)+OleDb -> SQLite+System.Data.SQLite -> SQLite+Microsoft.Data.Sqlite
 -- 表结构严格对齐原 course 表：ID / Name / Credit / Remark
+--
+-- 注意：本脚本仅作结构说明与手工重建用，程序启动时由
+-- CourseRepository.EnsureDatabase() 用等价的 CREATE TABLE IF NOT EXISTS
+-- 自动建表，不依赖本文件（本文件被复制到输出目录，但代码不读取它）。
 -- ============================================================
 
 DROP TABLE IF EXISTS course;

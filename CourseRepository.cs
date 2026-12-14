@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Data;
 using System.IO;
+using System.Linq;
 using Microsoft.Data.Sqlite;
 
 namespace DataGridView
@@ -103,6 +104,7 @@ namespace DataGridView
 
         /// <summary>
         /// 连接字符串。Mode=ReadWriteCreate 允许库文件不存在时自动创建。
+        /// Pooling=true（默认）让短连接复用底层句柄，桌面单机反复开关连接不会有性能问题。
         /// </summary>
         public static string ConnectionString
         {
@@ -113,17 +115,19 @@ namespace DataGridView
                     DataSource = DatabaseFile,
                     Mode = SqliteOpenMode.ReadWriteCreate,
                     Cache = SqliteCacheMode.Shared,
-                    ForeignKeys = true
+                    ForeignKeys = true,
+                    Pooling = true
                 }.ToString();
             }
         }
 
         /// <summary>
-        /// 确保库和表存在。首次运行时自动建表并灌入初始数据。
+        /// 建库建表 + 首次灌种子数据。调用方通常不用直接调，读写入口已自动保证。
         /// </summary>
         public static void EnsureDatabase()
         {
-            string file = DatabaseFile;            string dir = Path.GetDirectoryName(file);
+            string file = DatabaseFile;
+            string dir = Path.GetDirectoryName(file);
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
             {
                 Directory.CreateDirectory(dir);
@@ -132,6 +136,7 @@ namespace DataGridView
             using (var conn = new SqliteConnection(ConnectionString))
             {
                 conn.Open();
+                ApplyPragmas(conn);
 
                 const string createSql = @"
                     CREATE TABLE IF NOT EXISTS course (
@@ -139,7 +144,8 @@ namespace DataGridView
                         Name   TEXT    NOT NULL,
                         Credit REAL    NOT NULL DEFAULT 0,
                         Remark TEXT
-                    );";
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_course_name ON course(Name);";
                 using (var cmd = new SqliteCommand(createSql, conn))
                 {
                     cmd.ExecuteNonQuery();
@@ -153,6 +159,20 @@ namespace DataGridView
                         InsertSeedData(conn);
                     }
                 }
+            }
+        }
+
+        /// <summary>
+        /// 每次开连接都设的会话级 PRAGMA。
+        /// journal_mode 是库级属性（设一次就持久），busy_timeout 是连接级（每次都要设）。
+        /// busy_timeout 必须给：两个进程同时写时，不给就立刻报 database is locked，
+        /// 给了会等一会儿再报，日常使用体感差别很大。
+        /// </summary>
+        private static void ApplyPragmas(SqliteConnection conn)
+        {
+            using (var cmd = new SqliteCommand("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;", conn))
+            {
+                cmd.ExecuteNonQuery();
             }
         }
 
@@ -221,11 +241,22 @@ namespace DataGridView
 
             // 显式转义 % 和 _，避免用户输入被当通配符
             string escaped = keyword.Replace(@"\", @"\\").Replace("%", @"\%").Replace("_", @"\_");
-            var ps = new[]
+            return Fill(sql, new[] { new SqliteParameter("$keyword", "%" + escaped + "%") });
+        }
+
+        /// <summary>
+        /// 总记录数。给状态栏显示用。
+        /// </summary>
+        public static long Count()
+        {
+            EnsureInitialized();
+            using (var conn = new SqliteConnection(ConnectionString))
+            using (var cmd = new SqliteCommand("SELECT COUNT(*) FROM course", conn))
             {
-                new SqliteParameter("$keyword", "%" + escaped + "%")
-            };
-            return Fill(sql, ps);
+                conn.Open();
+                ApplyPragmas(conn);
+                return Convert.ToInt64(cmd.ExecuteScalar());
+            }
         }
 
         /// <summary>
@@ -238,8 +269,9 @@ namespace DataGridView
             using (var conn = new SqliteConnection(ConnectionString))
             using (var cmd = new SqliteCommand(sql, conn))
             {
-                cmd.Parameters.Add(new SqliteParameter("$id", id));
+                cmd.Parameters.Add(Param("$id", id));
                 conn.Open();
+                ApplyPragmas(conn);
                 using (var reader = cmd.ExecuteReader())
                 {
                     if (!reader.Read()) return null;
@@ -273,12 +305,14 @@ namespace DataGridView
             using (var conn = new SqliteConnection(ConnectionString))
             using (var cmd = new SqliteCommand(sql, conn))
             {
-                cmd.Parameters.Add(new SqliteParameter("$name", course.Name.Trim()));
-                cmd.Parameters.Add(new SqliteParameter("$credit", course.Credit));
-                cmd.Parameters.Add(new SqliteParameter("$remark",
-                    string.IsNullOrWhiteSpace(course.Remark) ? (object)DBNull.Value : course.Remark.Trim()));
+                cmd.Parameters.Add(Param("$name", course.Name.Trim()));
+                cmd.Parameters.Add(Param("$credit", course.Credit));
+                // Remark 空串存 NULL：避免库里同时出现 '' 和 NULL 两种"没填"
+                cmd.Parameters.Add(Param("$remark",
+                    string.IsNullOrWhiteSpace(course.Remark) ? null : course.Remark.Trim()));
 
                 conn.Open();
+                ApplyPragmas(conn);
                 object result = cmd.ExecuteScalar();
                 return Convert.ToInt64(result);
             }
@@ -304,18 +338,11 @@ namespace DataGridView
                        Remark = $remark
                  WHERE ID = $id";
 
-            using (var conn = new SqliteConnection(ConnectionString))
-            using (var cmd = new SqliteCommand(sql, conn))
-            {
-                cmd.Parameters.Add(new SqliteParameter("$name", course.Name.Trim()));
-                cmd.Parameters.Add(new SqliteParameter("$credit", course.Credit));
-                cmd.Parameters.Add(new SqliteParameter("$remark",
-                    string.IsNullOrWhiteSpace(course.Remark) ? (object)DBNull.Value : course.Remark.Trim()));
-                cmd.Parameters.Add(new SqliteParameter("$id", course.ID));
-
-                conn.Open();
-                return cmd.ExecuteNonQuery();
-            }
+            return Execute(sql,
+                Param("$name", course.Name.Trim()),
+                Param("$credit", course.Credit),
+                Param("$remark", string.IsNullOrWhiteSpace(course.Remark) ? null : course.Remark.Trim()),
+                Param("$id", course.ID));
         }
 
         // ===================== 删（Delete） =====================
@@ -326,38 +353,50 @@ namespace DataGridView
         public static int Delete(long id)
         {
             EnsureInitialized();
-            const string sql = "DELETE FROM course WHERE ID = $id";
-            using (var conn = new SqliteConnection(ConnectionString))
-            using (var cmd = new SqliteCommand(sql, conn))
-            {
-                cmd.Parameters.Add(new SqliteParameter("$id", id));
-                conn.Open();
-                return cmd.ExecuteNonQuery();
-            }
+            return Execute("DELETE FROM course WHERE ID = $id", Param("$id", id));
         }
 
         /// <summary>
-        /// 批量删除（DataGridView 支持多选，一次删多行）。事务包裹，避免删一半失败。
+        /// 批量删除（DataGridView 支持多选，一次删多行）。
+        ///
+        /// 不用循环单删，拼成一条 `WHERE ID IN ($p0,$p1,...)`：
+        /// SQLite 单条语句最多 32766 个变量，这里 500 一批，够用且不会爆参数上限。
+        /// 同一事务内多批执行，要么全成功要么全回滚。
         /// </summary>
         public static int DeleteMany(IEnumerable<long> ids)
         {
             if (ids == null) return 0;
+
+            // 去重再删，否则同一个 ID 出现两次会让计数虚高
+            List<long> list = ids.Distinct().ToList();
+            if (list.Count == 0) return 0;
+
             EnsureInitialized();
 
-            const string sql = "DELETE FROM course WHERE ID = $id";
+            const int batchSize = 500;
             int total = 0;
 
             using (var conn = new SqliteConnection(ConnectionString))
             {
                 conn.Open();
+                ApplyPragmas(conn);
                 using (var tran = conn.BeginTransaction())
-                using (var cmd = new SqliteCommand(sql, conn, tran))
                 {
-                    cmd.Parameters.Add(new SqliteParameter("$id", SqliteType.Integer));
-                    foreach (long id in ids)
+                    for (int offset = 0; offset < list.Count; offset += batchSize)
                     {
-                        cmd.Parameters["$id"].Value = id;
-                        total += cmd.ExecuteNonQuery();
+                        int take = Math.Min(batchSize, list.Count - offset);
+                        var names = new string[take];
+                        // 注意构造参数顺序是 (commandText, connection, transaction)，别传反
+                        using (var cmd = new SqliteCommand(string.Empty, conn, tran))
+                        {
+                            for (int i = 0; i < take; i++)
+                            {
+                                names[i] = "$id" + i;
+                                cmd.Parameters.Add(Param(names[i], list[offset + i]));
+                            }
+                            cmd.CommandText = "DELETE FROM course WHERE ID IN (" + string.Join(",", names) + ")";
+                            total += cmd.ExecuteNonQuery();
+                        }
                     }
                     tran.Commit();
                 }
@@ -366,6 +405,53 @@ namespace DataGridView
         }
 
         // ===================== 内部工具 =====================
+
+        /// <summary>
+        /// 把 .NET 的 null 统一换成 DBNull。
+        ///
+        /// 这一条是踩过坑的：Microsoft.Data.Sqlite 的 SqliteParameter 用 null 表示
+        /// “这个参数还没赋值”，执行时会抛 InvalidOperationException: Value must be set.
+        /// （不是报 SQL NULL，是直接崩）。必须显式传 DBNull.Value 才是 SQL NULL。
+        /// </summary>
+        private static object ToDbValue(object value)
+        {
+            return value ?? (object)DBNull.Value;
+        }
+
+        /// <summary>
+        /// 造参数。名字统一补 $ 前缀，值统一处理 null。
+        /// </summary>
+        private static SqliteParameter Param(string name, object value)
+        {
+            if (!name.StartsWith("$", StringComparison.Ordinal))
+            {
+                name = "$" + name;
+            }
+            return new SqliteParameter(name, ToDbValue(value));
+        }
+
+        /// <summary>
+        /// 通用非查询执行（增/改/删），返回受影响行数。短连接 + 自动 PRAGMA。
+        /// </summary>
+        private static int Execute(string sql, params SqliteParameter[] parameters)
+        {
+            using (var conn = new SqliteConnection(ConnectionString))
+            {
+                conn.Open();
+                ApplyPragmas(conn);
+                using (var cmd = new SqliteCommand(sql, conn))
+                {
+                    if (parameters != null && parameters.Length > 0)
+                    {
+                        foreach (SqliteParameter p in parameters)
+                        {
+                            cmd.Parameters.Add(Param(p.ParameterName, p.Value));
+                        }
+                    }
+                    return cmd.ExecuteNonQuery();
+                }
+            }
+        }
 
         /// <summary>
         /// 通用查询，手工把 reader 读进 DataTable。
@@ -383,11 +469,13 @@ namespace DataGridView
                 {
                     foreach (SqliteParameter p in parameters)
                     {
-                        cmd.Parameters.Add(new SqliteParameter(p.ParameterName, p.Value));
+                        // 不能直接 new SqliteParameter(name, value)：value 为 null 时执行会抛
+                        cmd.Parameters.Add(Param(p.ParameterName, p.Value));
                     }
                 }
 
                 conn.Open();
+                ApplyPragmas(conn);
                 using (var reader = cmd.ExecuteReader())
                 {
                     // 按结果集建列（保留 SQL 里的顺序）
