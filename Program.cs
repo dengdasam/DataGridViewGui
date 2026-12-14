@@ -1,7 +1,4 @@
 using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace DataGridView
@@ -14,8 +11,10 @@ namespace DataGridView
         [STAThread]
         static void Main()
         {
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
+            // .NET 6+ WinForms 的推荐写法：
+            // 统一应用 DPI 设置、默认字体、视觉样式（等效于原来的
+            // EnableVisualStyles + SetCompatibleTextRenderingDefault 组合）
+            ApplicationConfiguration.Initialize();
             Application.Run(new Form1());
         }
     }

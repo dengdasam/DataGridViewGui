@@ -1,9 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Data;
-using System.Data.SQLite;
 using System.IO;
-using System.Text;
+using Microsoft.Data.Sqlite;
 
 namespace DataGridView
 {
@@ -29,39 +28,61 @@ namespace DataGridView
     }
 
     /// <summary>
-    /// SQLite 数据访问层。
+    /// SQLite 数据访问层（.NET 10 + Microsoft.Data.Sqlite）。
     ///
     /// 设计要点：
-    /// 1. 库文件路径由 DatabaseFile 统一给出，不再写死相对路径（原项目 @"..\..\Database\Test.accdb"
-    ///    在 bin\Debug 下运行时实际指向 bin\..\..\ = 项目根往上一级，很容易找不到文件）。
-    /// 2. 全部使用参数化 SQL（@参数），不用 string.Format 拼 SQL。
-    ///    原项目的 "delete from course where ID={0}" 和 "where Name like '%{0}%'"
-    ///    既有 SQL 注入风险，也会在名称含单引号时直接报错。
-    /// 3. 每个方法自立连接（using），不做长连接。桌面单机应用下最稳。
+    /// 1. 库文件路径由 DatabaseFile 统一给出，不写死相对路径。
+    /// 2. 全部参数化 SQL（$参数），不用字符串拼接，杜绝注入与引号报错。
+    /// 3. 每个方法自立连接（using），桌面单机应用最稳。
+    /// 4. 相比旧版 System.Data.SQLite，Microsoft.Data.Sqlite 不用管
+    ///    SQLite.Interop.dll 的 x86/x64 复制问题，NuGet 已处理原生依赖。
     /// </summary>
     public static class CourseRepository
     {
         /// <summary>
+        /// 建库建表只做一次的标记。0=未做，1=已做（Interlocked 保证并发安全）。
+        /// 这样即使调用方忘了先调 EnsureDatabase，任何读写入口也不会报 no such table。
+        /// </summary>
+        private static int _initialized;
+
+        /// <summary>
+        /// 幂等初始化入口：已初始化过就直接返回，否则建库建表。
+        /// </summary>
+        private static void EnsureInitialized()
+        {
+            if (System.Threading.Interlocked.CompareExchange(ref _initialized, 1, 0) == 0)
+            {
+                try
+                {
+                    EnsureDatabase();
+                }
+                catch
+                {
+                    // 初始化失败要回滚标记，否则后续调用会误以为表已就绪
+                    System.Threading.Volatile.Write(ref _initialized, 0);
+                    throw;
+                }
+            }
+        }
+
+        /// <summary>
         /// 库文件路径。优先级：
-        ///   1. App.config 的 SqliteFile（绝对路径，换库只改配置）
+        ///   1. 环境变量 WMS_SQLITE_FILE（绝对路径，换库不改代码）
         ///   2. 程序目录\Database\Test.db
-        ///   3. 往上两级 \Database\Test.db（兼容 bin\Debug 调试运行）
+        ///   3. 往上两级 \Database\Test.db（兼容 dotnet run 从 bin\Debug 启动）
         /// </summary>
         public static string DatabaseFile
         {
             get
             {
-                // 1. 配置优先
-                string configured = System.Configuration.ConfigurationManager
-                    .AppSettings["SqliteFile"];
+                string configured = Environment.GetEnvironmentVariable("WMS_SQLITE_FILE");
                 if (!string.IsNullOrWhiteSpace(configured))
                 {
                     return Path.GetFullPath(configured.Trim());
                 }
 
-                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                string baseDir = AppContext.BaseDirectory;
 
-                // 2/3. 候选路径：程序目录 → 上两级（bin\Debug → bin → 项目根）
                 string[] candidates =
                 {
                     Path.Combine(baseDir, "Database", "Test.db"),
@@ -81,41 +102,37 @@ namespace DataGridView
         }
 
         /// <summary>
-        /// 连接字符串。FailIfMissing=False 允许库文件不存在时自动创建。
+        /// 连接字符串。Mode=ReadWriteCreate 允许库文件不存在时自动创建。
         /// </summary>
         public static string ConnectionString
         {
             get
             {
-                return new SQLiteConnectionStringBuilder
+                return new SqliteConnectionStringBuilder
                 {
                     DataSource = DatabaseFile,
-                    Version = 3,
-                    FailIfMissing = false,
-                    ForeignKeys = true,
-                    JournalMode = SQLiteJournalModeEnum.Delete
+                    Mode = SqliteOpenMode.ReadWriteCreate,
+                    Cache = SqliteCacheMode.Shared,
+                    ForeignKeys = true
                 }.ToString();
             }
         }
 
         /// <summary>
         /// 确保库和表存在。首次运行时自动建表并灌入初始数据。
-        /// 这是替代原 Access 文件"随项目一起提交"的做法，SQLite 更适合程序自愈。
         /// </summary>
         public static void EnsureDatabase()
         {
-            string file = DatabaseFile;
-            string dir = Path.GetDirectoryName(file);
+            string file = DatabaseFile;            string dir = Path.GetDirectoryName(file);
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
             {
                 Directory.CreateDirectory(dir);
             }
 
-            using (var conn = new SQLiteConnection(ConnectionString))
+            using (var conn = new SqliteConnection(ConnectionString))
             {
                 conn.Open();
 
-                // 表不存在则建
                 const string createSql = @"
                     CREATE TABLE IF NOT EXISTS course (
                         ID     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -123,13 +140,12 @@ namespace DataGridView
                         Credit REAL    NOT NULL DEFAULT 0,
                         Remark TEXT
                     );";
-                using (var cmd = new SQLiteCommand(createSql, conn))
+                using (var cmd = new SqliteCommand(createSql, conn))
                 {
                     cmd.ExecuteNonQuery();
                 }
 
-                // 空表则灌初始数据（让新克隆仓库的人启动就有内容可点）
-                using (var cmd = new SQLiteCommand("SELECT COUNT(*) FROM course", conn))
+                using (var cmd = new SqliteCommand("SELECT COUNT(*) FROM course", conn))
                 {
                     long count = Convert.ToInt64(cmd.ExecuteScalar());
                     if (count == 0)
@@ -140,7 +156,7 @@ namespace DataGridView
             }
         }
 
-        private static void InsertSeedData(SQLiteConnection conn)
+        private static void InsertSeedData(SqliteConnection conn)
         {
             var rows = new[]
             {
@@ -156,19 +172,19 @@ namespace DataGridView
                 new object[] { "体育",             1.0, null }
             };
 
-            const string sql = "INSERT INTO course (Name, Credit, Remark) VALUES (@Name, @Credit, @Remark)";
+            const string sql = "INSERT INTO course (Name, Credit, Remark) VALUES ($name, $credit, $remark)";
             using (var tran = conn.BeginTransaction())
-            using (var cmd = new SQLiteCommand(sql, conn, tran))
+            using (var cmd = new SqliteCommand(sql, conn, tran))
             {
-                cmd.Parameters.Add(new SQLiteParameter("@Name"));
-                cmd.Parameters.Add(new SQLiteParameter("@Credit"));
-                cmd.Parameters.Add(new SQLiteParameter("@Remark"));
+                cmd.Parameters.Add(new SqliteParameter("$name", SqliteType.Text));
+                cmd.Parameters.Add(new SqliteParameter("$credit", SqliteType.Real));
+                cmd.Parameters.Add(new SqliteParameter("$remark", SqliteType.Text));
 
                 foreach (object[] r in rows)
                 {
-                    cmd.Parameters["@Name"].Value = r[0];
-                    cmd.Parameters["@Credit"].Value = r[1];
-                    cmd.Parameters["@Remark"].Value = r[2] ?? (object)DBNull.Value;
+                    cmd.Parameters["$name"].Value = r[0];
+                    cmd.Parameters["$credit"].Value = r[1];
+                    cmd.Parameters["$remark"].Value = r[2] ?? (object)DBNull.Value;
                     cmd.ExecuteNonQuery();
                 }
                 tran.Commit();
@@ -182,13 +198,13 @@ namespace DataGridView
         /// </summary>
         public static DataTable QueryAll()
         {
+            EnsureInitialized();
             const string sql = "SELECT ID, Name, Credit, Remark FROM course ORDER BY ID";
             return Fill(sql, null);
         }
 
         /// <summary>
         /// 按课程名称模糊查询。keyword 为 null/空时等价于查全部。
-        /// 用参数化拼接 %keyword%，而不是把用户输入塞进 SQL 文本。
         /// </summary>
         public static DataTable QueryByName(string keyword)
         {
@@ -200,15 +216,14 @@ namespace DataGridView
             const string sql = @"
                 SELECT ID, Name, Credit, Remark
                 FROM course
-                WHERE Name LIKE @Keyword ESCAPE '\'
+                WHERE Name LIKE $keyword ESCAPE '\'
                 ORDER BY ID";
 
-            // SQLite 中 LIKE 默认对 ASCII 大小写不敏感，对中文无影响。
-            // 这里显式用 ESCAPE 处理用户输入里可能出现的 % 和 _（否则它们会被当通配符）
+            // 显式转义 % 和 _，避免用户输入被当通配符
             string escaped = keyword.Replace(@"\", @"\\").Replace("%", @"\%").Replace("_", @"\_");
             var ps = new[]
             {
-                new SQLiteParameter("@Keyword", "%" + escaped + "%")
+                new SqliteParameter("$keyword", "%" + escaped + "%")
             };
             return Fill(sql, ps);
         }
@@ -218,11 +233,12 @@ namespace DataGridView
         /// </summary>
         public static Course GetById(long id)
         {
-            const string sql = "SELECT ID, Name, Credit, Remark FROM course WHERE ID = @ID";
-            using (var conn = new SQLiteConnection(ConnectionString))
-            using (var cmd = new SQLiteCommand(sql, conn))
+            EnsureInitialized();
+            const string sql = "SELECT ID, Name, Credit, Remark FROM course WHERE ID = $id";
+            using (var conn = new SqliteConnection(ConnectionString))
+            using (var cmd = new SqliteCommand(sql, conn))
             {
-                cmd.Parameters.Add(new SQLiteParameter("@ID", id));
+                cmd.Parameters.Add(new SqliteParameter("$id", id));
                 conn.Open();
                 using (var reader = cmd.ExecuteReader())
                 {
@@ -240,24 +256,26 @@ namespace DataGridView
         // ===================== 增（Create） =====================
 
         /// <summary>
-        /// 新增课程，返回自增生成的 ID。插入后可以用它定位新行。
+        /// 新增课程，返回自增生成的 ID。
         /// </summary>
         public static long Insert(Course course)
         {
-            if (course == null) throw new ArgumentNullException("course");
-            if (string.IsNullOrWhiteSpace(course.Name)) throw new ArgumentException("课程名称不能为空", "course");
+            if (course == null) throw new ArgumentNullException(nameof(course));
+            if (string.IsNullOrWhiteSpace(course.Name)) throw new ArgumentException("课程名称不能为空", nameof(course));
+
+            EnsureInitialized();
 
             const string sql = @"
                 INSERT INTO course (Name, Credit, Remark)
-                VALUES (@Name, @Credit, @Remark);
+                VALUES ($name, $credit, $remark);
                 SELECT last_insert_rowid();";
 
-            using (var conn = new SQLiteConnection(ConnectionString))
-            using (var cmd = new SQLiteCommand(sql, conn))
+            using (var conn = new SqliteConnection(ConnectionString))
+            using (var cmd = new SqliteCommand(sql, conn))
             {
-                cmd.Parameters.Add(new SQLiteParameter("@Name", course.Name.Trim()));
-                cmd.Parameters.Add(new SQLiteParameter("@Credit", course.Credit));
-                cmd.Parameters.Add(new SQLiteParameter("@Remark",
+                cmd.Parameters.Add(new SqliteParameter("$name", course.Name.Trim()));
+                cmd.Parameters.Add(new SqliteParameter("$credit", course.Credit));
+                cmd.Parameters.Add(new SqliteParameter("$remark",
                     string.IsNullOrWhiteSpace(course.Remark) ? (object)DBNull.Value : course.Remark.Trim()));
 
                 conn.Open();
@@ -273,25 +291,27 @@ namespace DataGridView
         /// </summary>
         public static int Update(Course course)
         {
-            if (course == null) throw new ArgumentNullException("course");
-            if (course.ID <= 0) throw new ArgumentException("更新时必须提供有效 ID", "course");
-            if (string.IsNullOrWhiteSpace(course.Name)) throw new ArgumentException("课程名称不能为空", "course");
+            if (course == null) throw new ArgumentNullException(nameof(course));
+            if (course.ID <= 0) throw new ArgumentException("更新时必须提供有效 ID", nameof(course));
+            if (string.IsNullOrWhiteSpace(course.Name)) throw new ArgumentException("课程名称不能为空", nameof(course));
+
+            EnsureInitialized();
 
             const string sql = @"
                 UPDATE course
-                   SET Name   = @Name,
-                       Credit = @Credit,
-                       Remark = @Remark
-                 WHERE ID = @ID";
+                   SET Name   = $name,
+                       Credit = $credit,
+                       Remark = $remark
+                 WHERE ID = $id";
 
-            using (var conn = new SQLiteConnection(ConnectionString))
-            using (var cmd = new SQLiteCommand(sql, conn))
+            using (var conn = new SqliteConnection(ConnectionString))
+            using (var cmd = new SqliteCommand(sql, conn))
             {
-                cmd.Parameters.Add(new SQLiteParameter("@Name", course.Name.Trim()));
-                cmd.Parameters.Add(new SQLiteParameter("@Credit", course.Credit));
-                cmd.Parameters.Add(new SQLiteParameter("@Remark",
+                cmd.Parameters.Add(new SqliteParameter("$name", course.Name.Trim()));
+                cmd.Parameters.Add(new SqliteParameter("$credit", course.Credit));
+                cmd.Parameters.Add(new SqliteParameter("$remark",
                     string.IsNullOrWhiteSpace(course.Remark) ? (object)DBNull.Value : course.Remark.Trim()));
-                cmd.Parameters.Add(new SQLiteParameter("@ID", course.ID));
+                cmd.Parameters.Add(new SqliteParameter("$id", course.ID));
 
                 conn.Open();
                 return cmd.ExecuteNonQuery();
@@ -305,37 +325,38 @@ namespace DataGridView
         /// </summary>
         public static int Delete(long id)
         {
-            const string sql = "DELETE FROM course WHERE ID = @ID";
-            using (var conn = new SQLiteConnection(ConnectionString))
-            using (var cmd = new SQLiteCommand(sql, conn))
+            EnsureInitialized();
+            const string sql = "DELETE FROM course WHERE ID = $id";
+            using (var conn = new SqliteConnection(ConnectionString))
+            using (var cmd = new SqliteCommand(sql, conn))
             {
-                cmd.Parameters.Add(new SQLiteParameter("@ID", id));
+                cmd.Parameters.Add(new SqliteParameter("$id", id));
                 conn.Open();
                 return cmd.ExecuteNonQuery();
             }
         }
 
         /// <summary>
-        /// 批量删除（DataGridView 支持多选，一次删多行）。
-        /// 用事务包住，避免删一半失败。
+        /// 批量删除（DataGridView 支持多选，一次删多行）。事务包裹，避免删一半失败。
         /// </summary>
         public static int DeleteMany(IEnumerable<long> ids)
         {
             if (ids == null) return 0;
+            EnsureInitialized();
 
-            const string sql = "DELETE FROM course WHERE ID = @ID";
+            const string sql = "DELETE FROM course WHERE ID = $id";
             int total = 0;
 
-            using (var conn = new SQLiteConnection(ConnectionString))
+            using (var conn = new SqliteConnection(ConnectionString))
             {
                 conn.Open();
                 using (var tran = conn.BeginTransaction())
-                using (var cmd = new SQLiteCommand(sql, conn, tran))
+                using (var cmd = new SqliteCommand(sql, conn, tran))
                 {
-                    cmd.Parameters.Add(new SQLiteParameter("@ID"));
+                    cmd.Parameters.Add(new SqliteParameter("$id", SqliteType.Integer));
                     foreach (long id in ids)
                     {
-                        cmd.Parameters["@ID"].Value = id;
+                        cmd.Parameters["$id"].Value = id;
                         total += cmd.ExecuteNonQuery();
                     }
                     tran.Commit();
@@ -347,33 +368,45 @@ namespace DataGridView
         // ===================== 内部工具 =====================
 
         /// <summary>
-        /// 通用查询，返回 DataTable。
-        /// 用 SQLiteDataAdapter.Fill 而不是 SQLiteDataReader，是为了让 DataGridView
-        /// 能直接绑定（DataTable 支持排序/列宽持久化）。这里不涉及 DataAdapter 的回写，
-        /// 增删改全部走独立的参数化 SQL。
+        /// 通用查询，手工把 reader 读进 DataTable。
+        /// Microsoft.Data.Sqlite 不提供 SqliteDataAdapter，手工填充反而更可控：
+        /// 列名、列类型、DBNull 处理都明确，也不会有主键推断失败的问题。
         /// </summary>
-        private static DataTable Fill(string sql, SQLiteParameter[] parameters)
+        private static DataTable Fill(string sql, SqliteParameter[] parameters)
         {
             var dt = new DataTable();
-            using (var conn = new SQLiteConnection(ConnectionString))
+
+            using (var conn = new SqliteConnection(ConnectionString))
+            using (var cmd = new SqliteCommand(sql, conn))
             {
-                conn.Open();
-                using (var cmd = new SQLiteCommand(sql, conn))
+                if (parameters != null && parameters.Length > 0)
                 {
-                    if (parameters != null && parameters.Length > 0)
+                    foreach (SqliteParameter p in parameters)
                     {
-                        // 参数对象不能跨命令复用，这里逐个新建副本
-                        foreach (SQLiteParameter p in parameters)
+                        cmd.Parameters.Add(new SqliteParameter(p.ParameterName, p.Value));
+                    }
+                }
+
+                conn.Open();
+                using (var reader = cmd.ExecuteReader())
+                {
+                    // 按结果集建列（保留 SQL 里的顺序）
+                    for (int i = 0; i < reader.FieldCount; i++)
+                    {
+                        string colName = reader.GetName(i);
+                        Type colType = reader.GetFieldType(i) ?? typeof(object);
+                        if (dt.Columns.Contains(colName))
                         {
-                            cmd.Parameters.Add(new SQLiteParameter(p.ParameterName, p.Value));
+                            colName = colName + "_" + i;   // 防同名列冲突
                         }
+                        dt.Columns.Add(colName, colType);
                     }
 
-                    using (var adapter = new SQLiteDataAdapter(cmd))
+                    object[] values = new object[reader.FieldCount];
+                    while (reader.Read())
                     {
-                        // 关闭 DataAdapter 的隐式命令生成，避免它对无主键结果集推断失败时报错
-                        adapter.MissingSchemaAction = MissingSchemaAction.AddWithKey;
-                        adapter.Fill(dt);
+                        reader.GetValues(values);
+                        dt.Rows.Add(values);
                     }
                 }
             }
