@@ -1,0 +1,33 @@
+# Visual Studio 生成输出
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+
+# Visual Studio 缓存
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# 构建产物（限定在 bin/obj 下，不要全局忽略 *.dll，否则 packages 里的驱动会被误伤）
+bin/**/*.dll
+bin/**/*.exe
+bin/**/*.pdb
+obj/**/*.dll
+obj/**/*.pdb
+
+# 自家生成的 SQLite 库文件（schema.sql 会保留，用于重建）
+Database/*.db
+Database/*.db-shm
+Database/*.db-wal
+Database/*.db-journal
+
+# 系统文件
+Thumbs.db
+.DS_Store
+
+# 说明：packages/ 目录整目录提交，因为其中包含 SQLite 的托管与非托管驱动，
+# 不提交的话克隆后必须联网还原 NuGet 包才能编译。想改成忽略 packages/ 的话，
+# 把上一行注释换成 packages/ 即可（前提是每台机器都能连 nuget.org）。
